@@ -31,6 +31,22 @@ async function sshHosts() {
   return hosts;
 }
 
+// Servers with an AppSignal app: ssh host → organization slug and app id (production).
+// The token is in the Keychain as herdr-appsignal-<host>, read on each request and never kept here.
+const APPSIGNAL = { vitrine: { org: "glenda-suellen-confeitaria", app: "6aed4097c078999ddcf688f0" } };
+const incidentUrl = ({ org, app }, number) => `https://appsignal.com/${org}/sites/${app}/exceptions/incidents/${number}`;
+const APPSIGNAL_EVERY = 60; // seconds
+const signalQuery = (id) => `{ app(id: "${id}") {
+  open: exceptionIncidents(state: OPEN, limit: 10) { number state count exceptionName actionNames namespace lastOccurredAt }
+  wip: exceptionIncidents(state: WIP, limit: 10) { number state count exceptionName actionNames namespace lastOccurredAt }
+  deployMarkers(limit: 3) { createdAt shortRevision exceptionCount }
+  uptimeMonitors { name alerts { resolvedAt } } } }`;
+
+function ago(iso) {
+  const s = (Date.now() - Date.parse(iso)) / 1000;
+  return s < 3600 ? `${Math.max(1, Math.round(s / 60))}m ago` : s < 86400 ? `${Math.round(s / 3600)}h ago` : `${Math.round(s / 86400)}d ago`;
+}
+
 const quote = (s) => `'${s.replace(/'/g, "'\\''")}'`;
 
 function parse(text) {
@@ -83,6 +99,7 @@ export default class Monitoring extends View {
   init(_props, cx) {
     this.every = INTERVALS.includes(load("every", 5)) ? load("every", 5) : 5;
     this.machine = load("machine", LOCAL);
+    this.folded = load("folded", []);
     this.reset();
     this.busy = false; this.lastRead = 0; this.request = 0; this.hosts = [];
     if (checking()) return;
@@ -91,11 +108,15 @@ export default class Monitoring extends View {
       if (window()?.visible === false) return;
       if (!shown(layout(), props()?.block ?? "monitoring")) return;
       if (Date.now() - this.lastRead >= this.every * 1000) this.read(cx);
+      if (APPSIGNAL[this.machine] && Date.now() - this.signalRead >= APPSIGNAL_EVERY * 1000) this.readSignal(cx);
     });
     this.read(cx);
   }
 
-  reset() { this.stats = null; this.error = null; this.cpuHistory = []; this.net = null; }
+  reset() {
+    this.stats = null; this.error = null; this.cpuHistory = []; this.net = null;
+    this.signal = null; this.signalError = null; this.signalRead = 0;
+  }
 
   // The machines to offer: this computer, then every server in ~/.ssh/config.
   choices() {
@@ -149,6 +170,65 @@ export default class Monitoring extends View {
     });
   }
 
+  // Open errors, uptime and recent deploys from AppSignal, for servers listed in APPSIGNAL.
+  readSignal(cx) {
+    const host = this.machine, app = APPSIGNAL[host];
+    if (!app || this.signalBusy) return;
+    this.signalBusy = true; this.signalRead = Date.now();
+    cx.spawn(async (cx) => {
+      try {
+        const key = await exec("security", ["find-generic-password", "-s", `herdr-appsignal-${host}`, "-w"], { timeout: 10000 });
+        const token = key.stdout.trim();
+        if (!token) throw new Error(`No Keychain item herdr-appsignal-${host}`);
+        const res = await fetch(`https://appsignal.com/graphql?token=${encodeURIComponent(token)}`, {
+          method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ query: signalQuery(app.app) }),
+        });
+        const json = await res.json();
+        if (json.errors?.length) throw new Error(json.errors[0].message);
+        if (host === this.machine) { this.signal = json.data.app; this.signalError = null; }
+      } catch (e) {
+        if (host === this.machine) this.signalError = String(e?.message ?? e);
+      } finally {
+        this.signalBusy = false; cx.notify();
+      }
+    });
+  }
+
+  signalCard(t) {
+    const a = this.signal;
+    const failed = this.signalError && div().text_size(11).text_color(t.ansi1).child(this.signalError);
+    if (!a) return this.card("AppSignal", "", t, failed || this.detail("Reading…", t));
+    // Unresolved errors: open (red) and work in progress (amber), most recent first.
+    const open = [...(a.open ?? []), ...(a.wip ?? [])]
+      .sort((x, y) => Date.parse(y.lastOccurredAt) - Date.parse(x.lastOccurredAt));
+    const color = (i) => (i.state === "OPEN" ? t.ansi1 : t.blocked);
+    const site = APPSIGNAL[this.machine];
+    const count = open.length
+      ? div().text_color(a.open?.length ? t.ansi1 : t.blocked).child(`${open.length} error${open.length > 1 ? "s" : ""}`)
+      : "no open errors";
+    return this.card("AppSignal", count, t,
+      ...(failed ? [failed] : []),
+      // Each error opens its incident on appsignal.com.
+      ...open.map((i) => v_flex().id(`incident-${i.number}`).gap(1).cursor_pointer()
+        .tooltip("Open in AppSignal")
+        .on_click(() => { exec("open", [incidentUrl(site, i.number)]); })
+        .child(h_flex().gap(8).items_center().text_size(11.5)
+          .child(div().flex_1().min_w(0).truncate().text_color(color(i)).hover((s) => s.underline())
+            .child(`#${i.number} ${i.exceptionName}`))
+          .child(div().px(5).rounded(4).border_1().border_color(color(i)).text_size(9.5).text_color(color(i))
+            .child(i.state === "WIP" ? "wip" : i.state.toLowerCase()))
+          .child(div().text_color(t.muted).child(`${i.count}×`)))
+        .child(this.detail(`${i.actionNames?.[0] ?? i.namespace} · ${ago(i.lastOccurredAt)}`, t))),
+      ...(a.uptimeMonitors ?? []).map((m) => {
+        const down = m.alerts.some((x) => !x.resolvedAt);
+        return h_flex().gap(6).items_center().text_size(11)
+          .child(div().size(7).rounded(4).flex_none().bg(down ? t.ansi1 : t.ansi2))
+          .child(div().text_color(t.muted).child(`${m.name} ${down ? "down" : "up"}`));
+      }),
+      ...(a.deployMarkers ?? []).map((d) =>
+        this.detail(`deploy ${d.shortRevision} · ${ago(d.createdAt)} · ${d.exceptionCount} error${d.exceptionCount === 1 ? "" : "s"}`, t)));
+  }
+
   bar(fraction, color, t) {
     const f = Math.max(0, Math.min(1, fraction || 0));
     return div().h(6).w_full().rounded(3).bg(t.raised).overflow_hidden()
@@ -158,12 +238,19 @@ export default class Monitoring extends View {
   // Green under 60%, amber under 85%, red above.
   level(fraction, t) { return fraction < 0.6 ? t.ansi2 : fraction < 0.85 ? t.blocked : t.ansi1; }
 
+  // Click a card's title row to fold it to that row; folds are kept per card title.
   card(title, value, t, ...rest) {
+    const folded = this.folded.includes(title);
     return v_flex().flex_none().p(10).gap(6).rounded(8).border_1().border_color(t.border)
-      .child(h_flex().items_center().text_size(11.5)
+      .child(h_flex().id(`card-${title}`).items_center().gap(6).text_size(11.5).cursor_pointer()
+        .on_click((_e, cx) => {
+          this.folded = folded ? this.folded.filter((x) => x !== title) : [...this.folded, title];
+          save("folded", this.folded); cx.notify();
+        })
+        .child(div().w(8).text_size(9).text_color(t.dim).child(folded ? "▸" : "▾"))
         .child(div().text_color(t.muted).child(title)).child(div().flex_1())
         .child(div().font_medium().text_color(t.foreground).child(value)))
-      .children(rest);
+      .when(!folded, (el) => el.children(rest));
   }
 
   detail(text, t) { return div().text_size(11).text_color(t.dim).child(text); }
@@ -267,6 +354,7 @@ export default class Monitoring extends View {
     else if (!s) body = [div().p(4).text_size(11.5).text_color(this.error ? t.ansi1 : t.dim).child(this.error ?? "Reading…")];
     else body = [
       ...(this.error ? [div().text_size(11).text_color(t.ansi1).child(`Last read failed: ${this.error}`)] : []),
+      ...(APPSIGNAL[this.machine] ? [this.signalCard(t)] : []),
       ...this.cards(s, t),
     ];
 
