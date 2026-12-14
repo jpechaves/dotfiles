@@ -43,17 +43,21 @@ Only my own files are here. Herdr writes the rest of `~/.config/herdr-app` itsel
 .config/herdr-app/
 ├── keys.json                   key bindings (adds cmd-alt-t for Auto Title)
 ├── settings.json               zoom, sounds, terminal options
+├── AGENTS.local.md             notes on this setup for agents editing Herdr (read with Herdr's AGENTS.md)
 ├── layouts/my-herdr.json       my layout: a copy of Herdr's `main` with two extra panels
 └── mods/
     ├── my-sheet-tabs/          copy of Herdr's tab bar, with GitHub and Monitoring buttons
     ├── github/                 panel: issues and PRs (assigned, authored, to review) by repo, with CI status
     ├── monitoring/             panel: CPU, memory, disk, network, battery and top processes
-    │                           for this Mac or any server in ~/.ssh/config, over plain ssh
+    │                           for this Mac or any server in ~/.ssh/config, over plain ssh,
+    │                           plus AppSignal errors, uptime and deploys for vitrine
     └── auto-title/             names tabs from what they're doing
                                 (third-party, MIT: github.com/kryptamine/herdr-auto-title)
 ```
 
 - **Needs:** `gh` logged in (GitHub panel) and SSH access to servers (Monitoring).
+  The AppSignal card needs a personal API token in the Keychain:
+  `security add-generic-password -a "$USER" -s herdr-appsignal-vitrine -w`
 - **To use:** copy the files into `~/.config/herdr-app`. Herdr loads them within a second,
   then switch to the layout with `ctrl-shift-l` (or `herdr-app do layout.switch '{"name":"my-herdr"}'`).
 - **Auto Title** needs its background program: press `cmd-alt-t` and click Install.
