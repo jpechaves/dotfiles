@@ -15,6 +15,9 @@ There is no install script. Copy what you need into place.
 ├── .vimrc                      Vim
 ├── LSP.sublime-settings        Sublime Text LSP (ruby-lsp)
 ├── Preferences.sublime-settings Sublime Text preferences
+├── .agents/
+│   ├── AGENTS.md               rules shared by Claude Code, OpenCode and Antigravity CLI
+│   └── skills/                 skills shared by the same three (see Agent skills below)
 ├── .claude/
 │   ├── settings.json           Claude Code: permissions mode, status line, plugins
 │   └── statusline.sh           status line: model | folder | branch | context | usage limits
@@ -34,6 +37,38 @@ The Sublime Text files are the exception to the mirror rule: they go in
 - `.zprofile` loads Homebrew; `.zshrc` loads antidote first (so its completions are in
   place before oh-my-zsh runs `compinit`), then oh-my-zsh, then mise.
 - `$EDITOR` is `vim` over SSH, otherwise `cot -w`.
+
+## Agent skills
+
+`.agents/` is the one exception to copying: symlink to it, so an edit here reaches every tool.
+From the repo root:
+
+```sh
+repo="$PWD/.agents"
+mkdir -p ~/.agents/skills ~/.claude/skills ~/.config/opencode ~/.gemini/antigravity-cli/skills
+
+# skills: OpenCode reads ~/.agents/skills, Antigravity CLI has its own folder
+for skill in humanizer i-have-adhd; do
+  ln -s "$repo/skills/$skill" ~/.agents/skills/$skill
+  ln -s "$repo/skills/$skill" ~/.gemini/antigravity-cli/skills/$skill
+done
+ln -s "$repo/skills/humanizer" ~/.claude/skills/humanizer
+
+# shared rules, under the name each tool looks for
+ln -s "$repo/AGENTS.md" ~/.claude/CLAUDE.md
+ln -s "$repo/AGENTS.md" ~/.config/opencode/AGENTS.md
+ln -s "$repo/AGENTS.md" ~/.gemini/GEMINI.md
+```
+
+`ln` stops with "File exists" if something is already there. Check it before removing it.
+
+- `i-have-adhd` isn't linked into Claude Code, which gets it from its plugin.
+- **Add a skill:** create `.agents/skills/<name>/SKILL.md`, then link it like `humanizer`.
+- **Update a third-party skill** (nothing updates by itself): copy the new files over the old
+  ones, read `git diff`, then commit. `humanizer` comes from
+  [blader/humanizer](https://github.com/blader/humanizer). `i-have-adhd` was copied from the
+  Claude plugin, version 0.5.0, and updating the plugin doesn't update this copy.
+- MCP servers are set up in Claude Code only and aren't in this repo.
 
 ## Herdr
 
