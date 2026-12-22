@@ -21,6 +21,9 @@ There is no install script. Copy what you need into place.
 ├── .claude/
 │   ├── settings.json           Claude Code: permissions mode, status line, plugins
 │   └── statusline.sh           status line: model | folder | branch | context | usage limits
+├── .gemini/
+│   └── antigravity-cli/
+│       └── statusline.sh       Antigravity CLI status line: same layout as Claude Code
 └── .config/
     ├── mise/config.toml        tool versions (node, ruby)
     ├── opencode/               OpenCode CLI preferences
