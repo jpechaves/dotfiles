@@ -5,9 +5,14 @@
 - `mods/github`: lists open issues assigned to a GitHub user and open PRs assigned to
   or authored by them, grouped by repo, with CI status, via `gh search` and
   `gh api graphql` (needs `gh` logged in). The user (default `jpechaves`), the
-  All/PRs/To review/Issues filter and collapsed repos are typed/picked in the panel and kept
+  All/PRs/Review/Issues filter and collapsed repos are typed/picked in the panel and kept
   in the mod's localStorage. Refreshes every 5 min while the window is
   visible, or with its refresh button. Clicking a row opens it in the browser.
+  PRs to review are badged to review / new commits / reviewed, by comparing the user's last
+  review or comment with the last commit's date; the Review tab sorts by that inside each repo.
+  Each row's Fix (issue) or Review (PR) button lists the installed agents. `work.js` finds the
+  clone in ~/Workspace by its origin, makes a worktree in ~/.herdr/worktrees/<repo>/ and starts
+  the agent there in a new space. The prompts with the usual rules are at the top of `work.js`.
 - `my-sheet-tabs` changes vs. the original: always adds "github" to the enabled
   panels and draws GitHub and Monitoring buttons after Changes.
 - `mods/auto-title`: third-party mod from github.com/kryptamine/herdr-auto-title (mod/,

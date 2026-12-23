@@ -1,6 +1,7 @@
 import { View, div, svg } from "gpui-kit";
 import { v_flex, h_flex, Scrollbar, InputState, Input } from "gpui-base";
-import { exec, theme, props, window, checking } from "herdr";
+import { exec, theme, props, window, checking, knownAgents, notify } from "herdr";
+import { startWork } from "./work.js";
 
 // Whose work to list until someone types another name in the panel.
 const DEFAULT_USER = "jpechaves";
@@ -9,7 +10,7 @@ const EVERY = 5 * 60 * 1000;
 const PENDING_EVERY = 60 * 1000;
 const LIMIT = "100";
 const VALID_USER = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
-const FILTERS = [["all", "All"], ["prs", "PRs"], ["review", "To review"], ["issues", "Issues"]];
+const FILTERS = [["all", "All"], ["prs", "PRs"], ["review", "Review"], ["issues", "Issues"]];
 
 function ago(iso) {
   const s = Math.max(0, (Date.now() - Date.parse(iso)) / 1000);
@@ -59,6 +60,31 @@ async function ciStates(user) {
   return map;
 }
 
+// Where each PR to review stands, keyed by URL: did the user review or comment, and was that after its last commit?
+const REVIEW_FIELDS = `nodes{... on PullRequest{url commits(last:1){nodes{commit{committedDate}}}
+  reviews(last:20,author:$user){nodes{submittedAt}} comments(last:100){nodes{author{login} createdAt}}}}`;
+const REVIEW_QUERY = `query($a:String!,$b:String!,$user:String!){a:search(query:$a,type:ISSUE,first:100){${REVIEW_FIELDS}} b:search(query:$b,type:ISSUE,first:100){${REVIEW_FIELDS}}}`;
+async function reviewStates(user) {
+  const data = (await gh(["api", "graphql", "-f", `a=is:pr is:open review-requested:${user}`,
+    "-f", `b=is:pr is:open reviewed-by:${user}`, "-f", `user=${user}`, "-f", `query=${REVIEW_QUERY}`])).data ?? {};
+  const map = {};
+  for (const n of [...(data.a?.nodes ?? []), ...(data.b?.nodes ?? [])]) {
+    if (!n?.url) continue;
+    const comments = n.comments.nodes.filter((c) => c.author?.login?.toLowerCase() === user.toLowerCase());
+    const mine = [...n.reviews.nodes.map((x) => x.submittedAt), ...comments.map((c) => c.createdAt)].filter(Boolean).sort().at(-1);
+    const commit = n.commits.nodes[0]?.commit.committedDate ?? "";
+    map[n.url] = !mine ? "todo" : commit > mine ? "changed" : "reviewed";
+  }
+  return map;
+}
+
+// `order`: what needs you comes first in the Review tab.
+const REVIEW_LOOK = {
+  todo: { label: "to review", color: "accent", order: 0 },
+  changed: { label: "new commits", color: "ansi3", order: 1 },
+  reviewed: { label: "reviewed", color: "dim", order: 2 },
+};
+
 const CI_LOOK = {
   SUCCESS: { label: "passing", color: "ansi2" },
   FAILURE: { label: "failing", color: "ansi1" },
@@ -77,7 +103,7 @@ function save(key, value) {
 
 export default class GitHub extends View {
   init(_props, cx) {
-    this.prs = []; this.issues = []; this.ci = {}; this.error = null; this.loading = false; this.loadedAt = 0;
+    this.prs = []; this.issues = []; this.ci = {}; this.reviews = {}; this.error = null; this.loading = false; this.loadedAt = 0;
     this.folded = load("folded", {});
     this.filter = load("filter", "all");
     this.user = load("user", DEFAULT_USER);
@@ -114,7 +140,7 @@ export default class GitHub extends View {
     this.input.blur();
     if (user === this.user) { this.refresh(cx); return; }
     this.user = user; save("user", user);
-    this.prs = []; this.issues = []; this.ci = {}; this.error = null; this.ciError = null; this.loadedAt = 0;
+    this.prs = []; this.issues = []; this.ci = {}; this.reviews = {}; this.error = null; this.ciError = null; this.loadedAt = 0;
     this.refresh(cx, true);
   }
 
@@ -130,23 +156,68 @@ export default class GitHub extends View {
     this.loading = true;
     cx.notify();
     cx.spawn(async (cx) => {
-      let prs, issues, ci, error = null, ciError = null;
+      let prs, issues, ci, reviews, error = null, ciError = null;
       try {
-        [prs, issues, ci] = await Promise.all([pullRequests(user), search("issues", "--assignee", user),
-          ciStates(user).catch((e) => { ciError = String(e?.message ?? e); return null; })]);
+        [prs, issues, ci, reviews] = await Promise.all([pullRequests(user), search("issues", "--assignee", user),
+          ciStates(user).catch((e) => { ciError = String(e?.message ?? e); return null; }),
+          reviewStates(user).catch((e) => { console.log("review states failed", e); return null; })]);
       } catch (e) {
         error = String(e?.message ?? e);
       }
       if (request !== this.request) return;
       if (!error) { this.prs = prs; this.issues = issues; }
       if (ci) this.ci = ci;
+      if (reviews) this.reviews = reviews;
       this.error = error; this.ciError = ciError;
       this.loading = false; this.loadedAt = Date.now();
       cx.notify();
     });
   }
 
+  // Opens or closes the agent choice under a row.
+  choose(url, cx) {
+    this.choosing = this.choosing === url ? null : url;
+    cx.notify();
+    if (!this.choosing) return;
+    cx.spawn(async (cx) => {
+      try { this.agents = (await knownAgents()).filter((a) => a.installed); }
+      catch (e) { this.choosing = null; notify({ title: "Couldn't list agents", body: String(e?.message ?? e), level: "error" }); }
+      cx.notify();
+    });
+  }
+
+  start(item, kind, agent, cx) {
+    if (this.starting) return;
+    this.starting = item.url; this.choosing = null;
+    cx.notify();
+    cx.spawn(async (cx) => {
+      try { await startWork(item, kind, agent, cx); }
+      catch (e) { notify({ title: `Couldn't start #${item.number}`, body: String(e?.message ?? e), level: "error" }); }
+      this.starting = null;
+      cx.notify();
+    });
+  }
+
+  workButton(item, kind, t) {
+    const label = this.starting === item.url ? "Starting…" : kind === "pr" ? "Review" : "Fix";
+    return h_flex().id(`gh-work-${item.url}`).flex_none().px(7).py(2).gap(4).items_center().rounded(5)
+      .bg(t.accent + "26").text_size(10.5).font_medium().text_color(t.accent).hover((s) => s.bg(t.accent + "40"))
+      .tooltip(`${kind === "pr" ? "Review" : "Fix"} with an agent in a new worktree`)
+      .on_click((_e, cx) => { cx.stop_propagation(); this.choose(item.url, cx); })
+      .child(svg(`mods/github/${kind === "pr" ? "review" : "fix"}.svg`).size(11).flex_none().text_color(t.accent))
+      .child(label);
+  }
+
+  agentChoice(item, kind, t) {
+    return h_flex().gap(4).flex_wrap().pt(3).children((this.agents ?? []).map((a) =>
+      div().id(`gh-agent-${a.key}-${item.url}`).px(7).py(2).rounded(5).bg(t.raised)
+        .text_size(11).text_color(t.foreground).hover((s) => s.bg(t.selected))
+        .on_click((_e, cx) => { cx.stop_propagation(); this.start(item, kind, a, cx); })
+        .child(a.name)));
+  }
+
   row(item, kind, t) {
+    const done = this.filter === "review" && this.reviews[item.url] === "reviewed";
     return v_flex().id(`gh-${kind}-${item.url}`).flex_none().px(8).py(5).gap(2).rounded(7)
       .cursor_pointer().hover((s) => s.bg(t.hover))
       .tooltip(item.url)
@@ -154,17 +225,29 @@ export default class GitHub extends View {
       .child(h_flex().gap(6).items_center().text_size(11).text_color(t.dim)
         .child(svg(`mods/github/${kind === "pr" ? "github" : "issue"}.svg`).size(12).flex_none()
           .text_color(kind === "pr" ? t.ansi5 : t.ansi2))
-        .child(div().min_w(0).truncate().child(`#${item.number}`))
+        .child(div().flex_none().child(`#${item.number}`))
         .when(Boolean(item.mine), (el) => el.child(div().px(4).rounded(3).border_1().border_color(t.border).text_size(10)
           .child("author")))
         .when(Boolean(item.isDraft), (el) => el.child(div().px(4).rounded(3).border_1().border_color(t.border).text_size(10).child("draft")))
-        .when(Boolean(item.review), (el) => el.child(div().px(4).rounded(3).border_1().border_color(t.accent).text_color(t.accent).text_size(10).child("review")))
+        .when(Boolean(item.review), (el) => el.child(this.reviewBadge(item, t)))
         .child(div().flex_1())
         .when(kind === "pr", (el) => el.child(this.ciBadge(item, t)))
-        .child(div().flex_none().child(ago(item.updatedAt))))
-      .child(div().text_size(12.5).text_color(item.isDraft ? t.muted : t.foreground).child(item.title))
+        .child(div().flex_none().child(ago(item.updatedAt)))
+        .child(this.workButton(item, kind, t)))
+      .child(div().text_size(12.5).text_color(item.isDraft || done ? t.muted : t.foreground).child(item.title))
       .when((item.labels?.length ?? 0) > 0, (el) => el.child(h_flex().gap(4).flex_wrap().pt(1).children(item.labels.slice(0, 4).map((l) =>
-        div().px(5).rounded(4).text_size(10).text_color(t.muted).bg(`#${l.color}33`).child(l.name)))));
+        div().px(5).rounded(4).text_size(10).text_color(t.muted).bg(`#${l.color}33`).child(l.name)))))
+      .when(this.choosing === item.url, (el) => el.child(this.agentChoice(item, kind, t)));
+  }
+
+  reviewBadge(item, t) {
+    const look = this.reviewLook(item);
+    return div().min_w(0).truncate().px(4).rounded(3).border_1().border_color(t[look.color]).text_color(t[look.color]).text_size(10).child(look.label);
+  }
+
+  // Plain "review" until its state is known.
+  reviewLook(item) {
+    return REVIEW_LOOK[this.reviews[item.url]] ?? { label: "review", color: "accent", order: 0 };
   }
 
   ciBadge(item, t) {
@@ -190,7 +273,8 @@ export default class GitHub extends View {
     };
     if (this.filter === "all") this.prs.forEach((i) => add(i, "pr"));
     if (this.filter === "prs") this.prs.filter((p) => p.assigned || p.mine).forEach((i) => add(i, "pr"));
-    if (this.filter === "review") this.prs.filter((p) => p.review).forEach((i) => add(i, "pr"));
+    if (this.filter === "review") this.prs.filter((p) => p.review)
+      .sort((a, b) => this.reviewLook(a).order - this.reviewLook(b).order).forEach((i) => add(i, "pr"));
     if (this.filter === "all" || this.filter === "issues") this.issues.forEach((i) => add(i, "issue"));
     return [...by.values()].sort((a, b) => (a.latest < b.latest ? 1 : -1));
   }
@@ -226,7 +310,7 @@ export default class GitHub extends View {
       review: this.prs.filter((p) => p.review).length, issues: this.issues.length };
     const segment = ([id, label]) => {
       const on = this.filter === id;
-      return h_flex().id(`gh-filter-${id}`).flex_1().h(24).gap(5).items_center().justify_center().rounded(6)
+      return h_flex().id(`gh-filter-${id}`).flex_auto().h(24).px(6).gap(5).items_center().justify_center().rounded(6)
         .cursor_pointer().text_size(11.5)
         .when(on, (el) => el.bg(t.background).font_medium()).text_color(on ? t.foreground : t.muted)
         .when(!on, (el) => el.hover((s) => s.text_color(t.foreground)))
